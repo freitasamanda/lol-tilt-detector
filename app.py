@@ -15,6 +15,8 @@ Fluxo de Interface:
 
 import base64
 import os
+import threading
+import time
 from pathlib import Path
 
 import joblib
@@ -23,9 +25,20 @@ import plotly.express as px
 import streamlit as st
 from dotenv import load_dotenv
 
-from src.collector import RiotCollector
+from src.collector import REGION_DEFAULT_PLATFORM, RiotCollector
 from src.features import TiltFeatureEngineer
-from src.model import TiltModelTrainer, FEATURE_COLUMNS
+from src.model import PROD_MODEL_PATH, TiltModelTrainer, FEATURE_COLUMNS
+from src.recent_tilts import (
+    get_snapshot_age_hours,
+    load_snapshot,
+    run_recent_tilts_analysis,
+)
+from src.ui_recent_tilts import (
+    format_collection_timestamp,
+    get_recent_tilts_css,
+    render_podium_html,
+    render_ranking_table_html,
+)
 
 # ==============================================================================
 # CONFIGURAÇÃO INICIAL DA PÁGINA
@@ -335,17 +348,22 @@ def style_8bit_chart(fig, title: str):
 # ==============================================================================
 @st.cache_resource
 def load_or_train_model():
-    model_path = Path("models/tilt_model.joblib")
-    if model_path.exists():
-        return joblib.load(model_path)
+    for model_path in (PROD_MODEL_PATH, Path("models/tilt_model.joblib")):
+        if model_path.exists():
+            return joblib.load(model_path)
 
     sample_path = Path("data/sample_matches.parquet")
     if sample_path.exists():
         df_raw = pd.read_parquet(sample_path)
+        ref_stats = TiltFeatureEngineer.fit_reference_stats(df_raw)
         engineer = TiltFeatureEngineer()
         df_feat = engineer.build_features(df_raw)
         trainer = TiltModelTrainer()
-        return trainer.fit_and_save(df_feat)
+        return trainer.fit_and_save(
+            df_feat,
+            model_path=str(PROD_MODEL_PATH),
+            reference_stats=ref_stats,
+        )
 
     return None
 
@@ -387,8 +405,71 @@ def fetch_live_player_matches(game_name: str, tag_line: str, region: str) -> pd.
     return pd.DataFrame(rows)
 
 
+RECENT_TILTS_LIVE_CACHE_TTL_SEC = 1800  # 30 minutos de cache compartilhado por região
+
+
+@st.cache_resource
+def _get_recent_tilts_live_cache() -> dict:
+    """Armazena cache compartilhado em memória (TTL 30 min) e lock contra tempestade de requisições."""
+    return {"entries": {}, "lock": threading.Lock()}
+
+
+def get_cached_live_recent_tilts(region: str) -> dict | None:
+    cache = _get_recent_tilts_live_cache()
+    entry = cache["entries"].get(region.lower())
+    if not entry:
+        return None
+    ts_saved, payload = entry
+    if (time.monotonic() - ts_saved) > RECENT_TILTS_LIVE_CACHE_TTL_SEC:
+        return None
+    return payload
+
+
+def run_or_get_live_recent_tilts(
+    region: str,
+    artifact: dict,
+    max_requests: int = 85,
+    progress_callback=None,
+) -> tuple[dict, bool]:
+    """
+    Executa a coleta ao vivo das últimas 24h na API da Riot com cache compartilhado de 30 min.
+    Retorna `(payload, from_cache)`.
+    """
+    region_key = region.lower()
+    cached = get_cached_live_recent_tilts(region_key)
+    if cached is not None:
+        return cached, True
+
+    api_key = get_riot_api_key()
+    if not api_key:
+        raise ValueError("Chave da Riot API não configurada no servidor.")
+
+    cache = _get_recent_tilts_live_cache()
+    with cache["lock"]:
+        # Revalida dentro do lock caso outro visitante tenha acabado de concluir a coleta
+        cached = get_cached_live_recent_tilts(region_key)
+        if cached is not None:
+            return cached, True
+
+        payload = run_recent_tilts_analysis(
+            region=region_key,
+            api_key=api_key,
+            artifact=artifact,
+            max_requests=max_requests,
+            lookback_hours=24,
+            include_mid_elo=True,
+            progress_callback=progress_callback,
+            save_as_snapshot=False,
+        )
+        cache["entries"][region_key] = (time.monotonic(), payload)
+        return payload, False
+
+
 def analyze_player_session(df_player_raw: pd.DataFrame, artifact: dict):
-    engineer = TiltFeatureEngineer(max_session_gap_min=15.0)
+    engineer = TiltFeatureEngineer(
+        max_session_gap_min=15.0,
+        reference_stats=artifact.get("reference_stats") or None,
+    )
     df_feat = engineer.build_features(df_player_raw)
 
     if df_feat.empty:
@@ -410,9 +491,13 @@ def analyze_player_session(df_player_raw: pd.DataFrame, artifact: dict):
 if "is_tilted" not in st.session_state:
     st.session_state.is_tilted = False
 if "current_view" not in st.session_state:
-    st.session_state.current_view = "home"  # 'home' | 'demo' | 'analytics'
+    st.session_state.current_view = "home"  # 'home' | 'demo' | 'analytics' | 'recent_tilts'
 if "analysis_result" not in st.session_state:
     st.session_state.analysis_result = None
+if "recent_tilts_results" not in st.session_state:
+    st.session_state.recent_tilts_results = {}
+if "selected_recent_region" not in st.session_state:
+    st.session_state.selected_recent_region = "americas"
 
 artifact = load_or_train_model()
 if not artifact:
@@ -525,6 +610,12 @@ elif st.session_state.current_view == "home":
                                     st.rerun()
                     except Exception as e:
                         st.error(f"Erro na consulta: {e}")
+
+        # Botão de destaque para a nova aba: Analisar os tilts mais recentes (24h)
+        if st.button("🔥 Analisar os tilts mais recentes", use_container_width=True):
+            st.session_state.selected_recent_region = region_input
+            st.session_state.current_view = "recent_tilts"
+            st.rerun()
 
         # Botões secundários 8-bit abaixo da consulta principal
         b_demo, b_sim, b_ana = st.columns(3)
@@ -703,5 +794,178 @@ elif st.session_state.current_view == "analytics":
         fig_rest.update_layout(yaxis_range=[0, 100])
         fig_rest = style_8bit_chart(fig_rest, "⏱️ IMPACTO DO RE-QUEUE IMPULSIVO")
         st.plotly_chart(fig_rest, use_container_width=True)
+
+    render_footer()
+
+# ==============================================================================
+# ESTADO 5: ANALISAR OS TILTS MAIS RECENTES (ÚLTIMAS 24 HORAS - PRODUÇÃO)
+# ==============================================================================
+elif st.session_state.current_view == "recent_tilts":
+    st.markdown(get_recent_tilts_css(), unsafe_allow_html=True)
+
+    st.markdown(
+        """
+        <div class="rpg-dialog-box" style="max-width: 780px; padding: 18px 24px;">
+            <div class="pixel-title" style="font-size: 1.02rem; margin-bottom: 10px;">
+                🔥 PERSONAGENS MAIS TILTADOS (ÚLTIMAS 24H) 🔥
+            </div>
+            <div class="pixel-text" style="font-size: 1.28rem;">
+                Coleta partidas ranqueadas das últimas 24h na Riot API, roda o modelo LightGBM
+                em produção para todos os jogadores coletados e monta o ranking Top 25 de tilt.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _, col_ctrl, _ = st.columns([1.2, 3.6, 1.2])
+    with col_ctrl:
+        st.markdown(
+            '<span class="pixel-field-label">🌎 Selecione a Região:</span>',
+            unsafe_allow_html=True,
+        )
+        region_options = ["americas", "europe", "asia", "sea"]
+        default_idx = (
+            region_options.index(st.session_state.selected_recent_region)
+            if st.session_state.selected_recent_region in region_options
+            else 0
+        )
+        selected_region = st.selectbox(
+            "Região 24h",
+            region_options,
+            index=default_idx,
+            format_func=lambda r: f"{r} (Servidor padrão: {REGION_DEFAULT_PLATFORM.get(r, 'BR1')})",
+            label_visibility="collapsed",
+        )
+        st.session_state.selected_recent_region = selected_region
+
+        btn_run, btn_back = st.columns([2, 1])
+        trigger_live_analysis = btn_run.button(
+            "🔥 Analisar os tilts mais recentes",
+            use_container_width=True,
+        )
+        if btn_back.button("⬅️ Voltar ao Início", use_container_width=True):
+            st.session_state.current_view = "home"
+            st.rerun()
+
+    # Execução ao vivo na Riot API quando o usuário clica no botão
+    if trigger_live_analysis:
+        progress_bar = st.progress(0.0, text="Conectando à Riot Games API...")
+        with st.status(
+            f"Coletando partidas das últimas 24h em {selected_region.upper()} ({REGION_DEFAULT_PLATFORM[selected_region]})...",
+            expanded=True,
+        ) as status_box:
+            def _on_progress(p: dict):
+                pct = float(p.get("progress", 0.0))
+                txt = (
+                    f"{p.get('stage', 'Coletando...')} | "
+                    f"Reqs: {p.get('requests_used', 0)}/{p.get('max_requests', 85)} | "
+                    f"Partidas: {p.get('matches_collected', 0)} | "
+                    f"Jogadores maratona: {p.get('players_qualified', 0)}"
+                )
+                progress_bar.progress(min(max(pct, 0.0), 1.0), text=txt)
+
+            try:
+                live_payload, from_cache = run_or_get_live_recent_tilts(
+                    region=selected_region,
+                    artifact=artifact,
+                    max_requests=85,
+                    progress_callback=_on_progress,
+                )
+                st.session_state.recent_tilts_results[selected_region] = live_payload
+                progress_bar.progress(1.0, text="Análise concluída!")
+                if from_cache:
+                    status_box.update(
+                        label="✅ Ranking das últimas 24h carregado do cache ao vivo (válido por 30 min)!",
+                        state="complete",
+                        expanded=False,
+                    )
+                else:
+                    status_box.update(
+                        label="✅ Coleta das últimas 24h e inferência do modelo concluídas!",
+                        state="complete",
+                        expanded=False,
+                    )
+            except PermissionError as exc:
+                progress_bar.empty()
+                status_box.update(label="🔑 Erro de autenticação na Riot API", state="error")
+                st.error(str(exc))
+            except Exception as exc:
+                progress_bar.empty()
+                status_box.update(label="❌ Falha na coleta ao vivo", state="error")
+                st.error(f"Não foi possível concluir a coleta ao vivo: {exc}")
+
+    # Arquitetura Híbrida: exibe resultado ao vivo da sessão/cache ou snapshot pré-coletado da região
+    active_payload = (
+        st.session_state.recent_tilts_results.get(selected_region)
+        or get_cached_live_recent_tilts(selected_region)
+        or load_snapshot(selected_region)
+    )
+
+    if active_payload:
+        summary = active_payload.get("summary", {})
+        ranking = active_payload.get("ranking", [])
+        src_label = (
+            "📡 Snapshot automático (coleta robusta em background)"
+            if summary.get("source") == "snapshot"
+            else "⚡ Coleta ao vivo na API da Riot"
+        )
+        ts_formatted = format_collection_timestamp(summary.get("collected_at_utc"))
+        snap_age = get_snapshot_age_hours(active_payload)
+        age_note = ""
+        if summary.get("source") == "snapshot" and snap_age is not None and snap_age > 6.0:
+            age_note = " — clique acima para atualizar ao vivo!"
+
+        st.markdown(
+            f"""
+            <div class="source-pill">
+                {src_label} • Região <strong>{summary.get('region', selected_region).upper()}</strong>
+                ({summary.get('platform', REGION_DEFAULT_PLATFORM[selected_region])}) •
+                Atualizado em <strong>{ts_formatted}</strong> •
+                Modelo v{summary.get('model_version', '2.0.0')} (Threshold ≥ {float(summary.get('alert_threshold', threshold)):.0%})
+                {age_note}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        _, k1, k2, k3, k4, _ = st.columns([0.6, 2, 2, 2, 2, 0.6])
+        k1.metric("Partidas (24h)", f"{int(summary.get('matches_collected', 0))}")
+        k2.metric("Jogadores Coletados", f"{int(summary.get('unique_players_collected', 0))}")
+        k3.metric("Sequências Avaliadas", f"{int(summary.get('sequences_evaluated_24h', 0))}")
+        k4.metric("Partidas com Tilt", f"{int(summary.get('total_tilts_detected', 0))}")
+
+        if ranking:
+            st.markdown(render_podium_html(ranking), unsafe_allow_html=True)
+            st.markdown(
+                render_ranking_table_html(
+                    ranking,
+                    title=f"🏆 TOP {min(25, len(ranking))} PERSONAGENS MAIS TILTADOS NAS ÚLTIMAS 24H ({summary.get('platform', 'BR1')})",
+                ),
+                unsafe_allow_html=True,
+            )
+            if len(ranking) < 25:
+                st.info(
+                    f"ℹ️ Na amostra coletada ({summary.get('matches_collected', 0)} partidas), "
+                    f"{len(ranking)} campeões distintos atingiram o limiar de tilt (≥ {float(summary.get('alert_threshold', threshold)):.0%})."
+                )
+        else:
+            st.warning(
+                "🧘 Nenhum personagem atingiu o limiar de tilt nas sequências válidas coletadas "
+                "nas últimas 24h nesta região. Tente novamente mais tarde ou selecione outra região."
+            )
+    else:
+        st.markdown(
+            f"""
+            <div class="rpg-dialog-box" style="max-width: 720px; border-color: #4cc9f0;">
+                <div class="pixel-text">
+                    Ainda não há snapshot pré-coletado para <strong>{selected_region.upper()}</strong>.<br>
+                    Clique em <strong>"🔥 Analisar os tilts mais recentes"</strong> acima para coletar
+                    os dados das últimas 24h direto da API da Riot!
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
     render_footer()

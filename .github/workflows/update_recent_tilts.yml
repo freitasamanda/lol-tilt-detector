@@ -1,0 +1,60 @@
+name: Atualizar Snapshot de Tilts 24h
+
+on:
+  schedule:
+    # Executa a cada 4 horas (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC)
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: "Regiões separadas por espaço (ex: americas europe asia sea)"
+        required: false
+        default: "americas"
+      max_requests:
+        description: "Orçamento máximo de requisições por região"
+        required: false
+        default: "400"
+
+permissions:
+  contents: write
+
+jobs:
+  update-snapshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Coletar partidas 24h e atualizar snapshots anonimizados
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+        run: |
+          REGIONS="${{ github.event.inputs.regions || 'americas' }}"
+          MAX_REQ="${{ github.event.inputs.max_requests || '400' }}"
+          for region in $REGIONS; do
+            echo "=== Atualizando região: $region ($MAX_REQ reqs) ==="
+            python -m src.recent_tilts --region "$region" --max-requests "$MAX_REQ" --save-snapshot
+          done
+
+      - name: Publicar snapshots atualizados (apenas agregados sem PII)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/snapshots/recent_tilts_*.json
+          if git diff --staged --quiet; then
+            echo "Nenhuma alteração nos snapshots."
+          else
+            git commit -m "chore(snapshots): atualiza ranking 24h de tilts"
+            git push
+          fi

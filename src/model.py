@@ -13,13 +13,18 @@ Decisões Metodológicas:
 """
 
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 import joblib
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
 from sklearn.model_selection import GroupKFold
 from sklearn.metrics import roc_auc_score, average_precision_score, precision_score, recall_score
+
+MODEL_VERSION = "2.0.0"
+PROD_MODEL_PATH = Path("models/tilt_model_prod.joblib")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -157,10 +162,15 @@ class TiltModelTrainer:
         }
         return metrics
 
-    def fit_and_save(self, df: pd.DataFrame, model_path: str = "models/tilt_model.joblib") -> dict:
+    def fit_and_save(
+        self,
+        df: pd.DataFrame,
+        model_path: str = "models/tilt_model_prod.joblib",
+        reference_stats: Optional[dict] = None,
+    ) -> dict:
         """
         Avalia o modelo via CV, treina a versão final com 100% dos dados disponíveis
-        e salva o artefato completo no disco.
+        e salva o artefato completo no disco (incluindo priors de treino para produção).
         """
         metrics = self.evaluate_cv(df)
 
@@ -179,11 +189,14 @@ class TiltModelTrainer:
 
         artifact = {
             "model": self.model,
+            "model_version": MODEL_VERSION,
+            "trained_at_utc": datetime.now(timezone.utc).isoformat(),
             "feature_columns": FEATURE_COLUMNS,
             "feature_labels": FEATURE_LABELS,
             "alert_threshold": self.alert_threshold,
             "metrics": metrics,
-            "feature_importances": importances.to_dict(orient="records")
+            "feature_importances": importances.to_dict(orient="records"),
+            "reference_stats": reference_stats or {},
         }
 
         out_file = Path(model_path)
@@ -194,18 +207,51 @@ class TiltModelTrainer:
         return artifact
 
 
+def predict_tilt_batch(df_feat: pd.DataFrame, artifact: dict) -> pd.DataFrame:
+    """
+    Executa inferência vetorizada do modelo LightGBM em produção sobre um lote
+    de sequências válidas, retornando o DataFrame enriquecido com `prob_tilt` e `is_tilted`.
+    """
+    result = df_feat.copy()
+    if result.empty:
+        result["prob_tilt"] = pd.Series(dtype=float)
+        result["is_tilted"] = pd.Series(dtype=bool)
+        return result
+
+    model = artifact["model"]
+    feature_cols = artifact.get("feature_columns", FEATURE_COLUMNS)
+    threshold = float(artifact.get("alert_threshold", 0.65))
+
+    probs = model.predict_proba(result[feature_cols])[:, 1]
+    result["prob_tilt"] = probs.astype(float)
+    result["is_tilted"] = result["prob_tilt"] >= threshold
+    return result
+
+
 # ==============================================================================
 # EXECUÇÃO DIRETA PELO TERMINAL
 # ==============================================================================
 if __name__ == "__main__":
+    from src.features import TiltFeatureEngineer
+
+    raw_path = Path("data/raw/matches_raw.parquet")
     features_path = Path("data/processed/features.parquet")
 
-    if not features_path.exists():
+    reference_stats: dict = {}
+    if raw_path.exists():
+        df_raw = pd.read_parquet(raw_path)
+        reference_stats = TiltFeatureEngineer.fit_reference_stats(df_raw)
+        engineer = TiltFeatureEngineer(max_session_gap_min=15.0)
+        df_features = engineer.build_features(df_raw)
+        features_path.parent.mkdir(parents=True, exist_ok=True)
+        df_features.to_parquet(features_path, index=False)
+    elif features_path.exists():
+        df_features = pd.read_parquet(features_path)
+    else:
         raise FileNotFoundError(
-            f"❌ Arquivo '{features_path}' não encontrado. Rode 'python src/features.py' primeiro."
+            f"❌ Nenhum dataset encontrado em '{raw_path}' ou '{features_path}'. "
+            "Rode 'python -m src.collector' primeiro."
         )
-
-    df_features = pd.read_parquet(features_path)
 
     if len(df_features) < 20:
         logger.warning(
@@ -214,7 +260,11 @@ if __name__ == "__main__":
         )
 
     trainer = TiltModelTrainer(alert_threshold=0.65, n_splits=5)
-    artifact = trainer.fit_and_save(df_features)
+    artifact = trainer.fit_and_save(
+        df_features,
+        model_path=str(PROD_MODEL_PATH),
+        reference_stats=reference_stats,
+    )
 
     metrics = artifact["metrics"]
     print("\n" + "=" * 55)

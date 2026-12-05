@@ -19,11 +19,16 @@ data/processed/*
 # Libera apenas a pasta e a amostra anonimizada para o Modo Demo
 !data/sample_matches.parquet
 
+# Libera snapshots agregados anonimizados das últimas 24h (zero PII/PUUID)
+!data/snapshots/
+!data/snapshots/recent_tilts_*.json
+
 # ==========================================
 # 3. MODELOS SERIALIZADOS (BINÁRIOS)
 # ==========================================
 models/*.joblib
 models/*.pkl
+!models/tilt_model_prod.joblib
 
 # ==========================================
 # 4. AMBIENTE PYTHON E SISTEMA OPERACIONAL

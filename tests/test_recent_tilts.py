@@ -341,6 +341,35 @@ class TestRecentTiltsPipeline(unittest.TestCase):
         for token in ("Yasuo", "Draven", "Viego", "MID", "ADC", "JUNGLE"):
             self.assertIn(token, table_html)
 
+    def test_streamlit_app_e2e_navigation_and_recent_tilts_view(self):
+        from pathlib import Path
+        from streamlit.testing.v1 import AppTest
+
+        app_path = str(Path(__file__).resolve().parent.parent / "app.py")
+        at = AppTest.from_file(app_path, default_timeout=20)
+        at.run()
+        self.assertFalse(at.exception, f"Erro na Home: {at.exception}")
+
+        home_buttons = [b.label for b in at.button]
+        self.assertTrue(any("Analisar os tilts mais recentes" in lbl for lbl in home_buttons))
+
+        # Abre a nova aba de tilts mais recentes
+        btn = next(b for b in at.button if "Analisar os tilts mais recentes" in b.label)
+        btn.click().run()
+        self.assertFalse(at.exception, f"Erro na aba recent_tilts: {at.exception}")
+
+        md_all = "\n".join(m.value for m in at.markdown)
+        self.assertIn(WARNING_MESSAGE, md_all)
+        self.assertIn('shape-rendering="crispEdges"', md_all)
+        self.assertIn("podium-stage", md_all)
+        self.assertIn("arcade-table", md_all)
+        self.assertEqual(len(at.metric), 4)
+
+        # Retorna à Landing Page
+        back_btn = next(b for b in at.button if "Voltar ao Início" in b.label)
+        back_btn.click().run()
+        self.assertFalse(at.exception, f"Erro ao voltar para Home: {at.exception}")
+
 
 if __name__ == "__main__":
     unittest.main()
